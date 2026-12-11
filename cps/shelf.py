@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from flask import Blueprint, flash, redirect, request, url_for, abort, jsonify
 from flask_babel import gettext as _
 from .cw_login import current_user
-from sqlalchemy.exc import InvalidRequestError, OperationalError
+from sqlalchemy.exc import InvalidRequestError, OperationalError, SQLAlchemyError
 from sqlalchemy.sql.expression import func, true
 
 from . import calibre_db, config, db, logger, ub
@@ -70,6 +70,7 @@ def add_to_shelf(shelf_id, book_id):
     try:
         ub.session.merge(shelf)
         ub.session.commit()
+        apply_stored_shelf_order(shelf.id)
         
         # Track shelf activity
         try:
@@ -160,6 +161,7 @@ def search_to_shelf(shelf_id):
         try:
             ub.session.merge(shelf)
             ub.session.commit()
+            apply_stored_shelf_order(shelf.id)
             flash(_("Books have been added to shelf: %(sname)s", sname=shelf.name), category="success")
         except (OperationalError, InvalidRequestError) as e:
             ub.session.rollback()
@@ -439,6 +441,42 @@ def delete_shelf_helper(cur_shelf):
     return True
 
 
+def _shelf_sort_order(sort_param):
+    """Order clauses for a shelf sort parameter, or None for manual ("stored") or unknown sorts."""
+    orders = {
+        'pubnew': [db.Books.pubdate.desc()],
+        'pubold': [db.Books.pubdate],
+        'shelfnew': [ub.BookShelf.date_added.desc()],
+        'shelfold': [ub.BookShelf.date_added],
+        'abc': [db.Books.sort],
+        'zyx': [db.Books.sort.desc()],
+        'new': [db.Books.timestamp.desc()],
+        'old': [db.Books.timestamp],
+        'authaz': [db.Books.author_sort.asc(), db.Series.name, db.Books.series_index],
+        'authza': [db.Books.author_sort.desc(), db.Series.name.desc(), db.Books.series_index.desc()],
+    }
+    return orders.get(sort_param)
+
+
+def apply_stored_shelf_order(shelf_id):
+    """Re-sort a shelf after books were added, using the current user's stored shelf sort.
+
+    Without this, new entries are appended at the end and the chosen sort (e.g. newest added
+    first) only takes effect once the shelf is opened in the web UI, so OPDS clients that
+    sync from the top of /opds/shelf/<id> miss new books (#1209). Manual order is kept.
+    The books are already saved at this point, so a failure here is logged and not raised.
+    """
+    if current_user.get_view_property("shelf", 'man') == 'on':
+        return
+    order = _shelf_sort_order(current_user.get_view_property("shelf", 'stored'))
+    if not order:
+        return
+    try:
+        change_shelf_order(shelf_id, order)
+    except SQLAlchemyError as e:
+        log.error("Could not apply stored sort to shelf %s: %s", shelf_id, e)
+
+
 def change_shelf_order(shelf_id, order):
     result = calibre_db.session.query(db.Books).outerjoin(db.books_series_link,
                                                           db.Books.id == db.books_series_link.c.book)\
@@ -462,28 +500,9 @@ def render_show_shelf(shelf_type, shelf_id, page_no, sort_param):
                     sort_param = current_user.get_view_property("shelf", 'stored')
                 else:
                     current_user.set_view_property("shelf", 'stored', sort_param)
-                if sort_param == 'pubnew':
-                    change_shelf_order(shelf_id, [db.Books.pubdate.desc()])
-                if sort_param == 'pubold':
-                    change_shelf_order(shelf_id, [db.Books.pubdate])
-                if sort_param == 'shelfnew':
-                    change_shelf_order(shelf_id, [ub.BookShelf.date_added.desc()])
-                if sort_param == 'shelfold':
-                    change_shelf_order(shelf_id, [ub.BookShelf.date_added])
-                if sort_param == 'abc':
-                    change_shelf_order(shelf_id, [db.Books.sort])
-                if sort_param == 'zyx':
-                    change_shelf_order(shelf_id, [db.Books.sort.desc()])
-                if sort_param == 'new':
-                    change_shelf_order(shelf_id, [db.Books.timestamp.desc()])
-                if sort_param == 'old':
-                    change_shelf_order(shelf_id, [db.Books.timestamp])
-                if sort_param == 'authaz':
-                    change_shelf_order(shelf_id, [db.Books.author_sort.asc(), db.Series.name, db.Books.series_index])
-                if sort_param == 'authza':
-                    change_shelf_order(shelf_id, [db.Books.author_sort.desc(),
-                                                  db.Series.name.desc(),
-                                                  db.Books.series_index.desc()])
+                order = _shelf_sort_order(sort_param)
+                if order:
+                    change_shelf_order(shelf_id, order)
             page = "shelf.html"
             pagesize = 0
         else:
@@ -572,6 +591,7 @@ def add_selected_to_shelf():
         try:
             ub.session.merge(shelf)
             ub.session.commit()
+            apply_stored_shelf_order(shelf.id)
             log.info(f"Successfully added {success_count} books to shelf: {shelf.name}")
         except (OperationalError, InvalidRequestError) as e:
             ub.session.rollback()
