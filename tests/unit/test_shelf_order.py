@@ -68,6 +68,7 @@ def shelf_env(tmp_path, monkeypatch):
     monkeypatch.setattr(db.CalibreDB, "session_factory", None)
     monkeypatch.setattr(db.CalibreDB, "config", None)
     monkeypatch.setattr(db.CalibreDB, "_init", False)
+    monkeypatch.setattr(db.Books, "_has_isbn_column", getattr(db.Books, "_has_isbn_column", None), raising=False)
     monkeypatch.setattr(shelf_module.calibre_db, "session", None)
     # Skips WAL and the KOReader checksum tables, neither is needed here.
     monkeypatch.setenv("NETWORK_SHARE_MODE", "true")
@@ -92,7 +93,7 @@ def shelf_env(tmp_path, monkeypatch):
     web.add_url_rule("/", "index", lambda: "")
     app.register_blueprint(web)
 
-    yield SimpleNamespace(app=app, user=user, shelf_id=shelf.id, books=book_ids)
+    yield SimpleNamespace(app=app, user=user, shelf_id=shelf.id, books=book_ids, app_db=app_db)
 
     db.CalibreDB.dispose()
     if db.CalibreDB.engine is not None:
@@ -198,3 +199,20 @@ class TestBulkAdd:
         _add_search_results(shelf_env, ["Bravo"])
 
         assert _feed_order(shelf_env) == ["Bravo", "Alpha"]
+
+
+class TestSortFailure:
+    def test_failed_resort_keeps_book_and_session_usable(self, shelf_env):
+        _set_shelf_sort(shelf_env, "shelfnew")
+        _seed_shelf(shelf_env, ["Alpha"])
+        # Make every order update fail with a constraint error, which ub.session_commit does not catch.
+        con = sqlite3.connect(shelf_env.app_db)
+        con.execute("CREATE TRIGGER block_order BEFORE UPDATE OF \"order\" ON book_shelf_link "
+                    "BEGIN SELECT RAISE(ABORT, 'blocked'); END")
+        con.commit()
+        con.close()
+
+        _add_one(shelf_env, "Bravo")
+
+        # The book is on the shelf (appended, as before the fix) and the shared session still works.
+        assert _feed_order(shelf_env) == ["Alpha", "Bravo"]

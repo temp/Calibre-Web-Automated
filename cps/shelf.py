@@ -474,6 +474,9 @@ def apply_stored_shelf_order(shelf_id):
     try:
         change_shelf_order(shelf_id, order)
     except SQLAlchemyError as e:
+        # Both sessions are shared between requests; leave them usable.
+        ub.session.rollback()
+        calibre_db.session.rollback()
         log.error("Could not apply stored sort to shelf %s: %s", shelf_id, e)
 
 
@@ -482,10 +485,13 @@ def change_shelf_order(shelf_id, order):
                                                           db.Books.id == db.books_series_link.c.book)\
         .outerjoin(db.Series).join(ub.BookShelf, ub.BookShelf.book_id == db.Books.id) \
         .filter(ub.BookShelf.shelf == shelf_id).order_by(*order).all()
-    for index, entry in enumerate(result):
-        book = ub.session.query(ub.BookShelf).filter(ub.BookShelf.shelf == shelf_id) \
-            .filter(ub.BookShelf.book_id == entry.id).first()
-        book.order = index
+    # Load the shelf entries once instead of one query per book; this now runs on every add.
+    entries = {entry.book_id: entry
+               for entry in ub.session.query(ub.BookShelf).filter(ub.BookShelf.shelf == shelf_id)}
+    for index, book in enumerate(result):
+        entry = entries.get(book.id)
+        if entry:  # removed from the shelf in the meantime
+            entry.order = index
     ub.session_commit("Shelf-id:{} - Order changed".format(shelf_id))
 
 
